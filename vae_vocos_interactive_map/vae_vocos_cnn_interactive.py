@@ -1,6 +1,6 @@
 """
 Audio Autoencoder for Vocos 48khz
-The encoder and decoder architectures employ recurrent neural networks
+The encoder and decoder architectures employ convolutional neural networks
 ------------------------------------------
 - Loads audio, VAE models, and vocoder.
 - Uses t-SNE to map latent encodings for visualization.
@@ -16,7 +16,6 @@ import threading
 import queue
 import torch
 from torch import nn
-from collections import OrderedDict
 import torchaudio
 from torchaudio.functional import highpass_biquad
 import sounddevice as sd
@@ -26,35 +25,60 @@ from sklearn.neighbors import NearestNeighbors
 from PyQt5 import QtWidgets, QtCore
 import pyqtgraph as pg
 import sys
-from matplotlib import pyplot as plt
 
-# ========= SETTINGS =========
+"""
+Settings
+"""
 
-# device settings
+"""
+Compute Device
+"""
+
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"Using {device.upper()} device")
 
+"""
+Audio Settings
+"""
+
 # audio settings
 audio_file = "data/audio/Take3_RO_37-4-1_HQ_audio_crop_48khz.wav"
-audio_output_device = 7
-audio_sr = 48000
+
+audio_sample_rate = 48000 # numer of audio samples per sec
 audio_channels = 1
-gen_buffer_size = 2048
+
+audio_window_length_vocos = 29696 # 117 mel frames worth of audio
+audio_window_length_vae = 2048 # 9 mel frames worth of audio
+audio_mel_count_vocos = None # will be calculated
+audio_mel_count_vae = None
+audio_mel_count_vae_per_vocos = None
+audio_window_offset = 960
+
+audio_output_device = 7
+
+"""
+VAE Model Settings
+"""
 
 # model settings
 latent_dim = 32
-ae_rnn_layer_count = 2
-ae_rnn_layer_size = 512
+ae_conv_channel_counts = [ 16, 32, 64, 128 ]
+ae_conv_kernel_size = (5, 3)
 ae_dense_layer_sizes = [ 512 ]
-ae_encoder_weights_file = "data/results/weights/audio_vocos_rnn_encoder_weights_epoch_400"
-ae_decoder_weights_file = "data/results/weights/audio_vocos_rnn_decoder_weights_epoch_400"
+ae_encoder_weights_file = "data/results/weights/audio_vocos_cnn_encoder_weights_epoch_400"
+ae_decoder_weights_file = "data/results/weights/audio_vocos_cnn_decoder_weights_epoch_400"
+
 
 # automated settings
-window_size = gen_buffer_size
+window_size = audio_window_length_vae
 window_offset = window_size // 2
-play_buffer_size = window_size * 16
+play_buffer_size = audio_window_length_vae * 16
 playback_latency = 1.0
 max_audio_queue_length = 32
+
+"""
+Load Audio
+"""
 
 # ==== Audio Loading ====
 assert os.path.exists(audio_file), f"Audio file not found: {audio_file}"
@@ -64,132 +88,139 @@ audio_source_samples = audio_waveform[0].to(device)
 audio_source_frame_index = 0
 hann_window = torch.from_numpy(np.hanning(window_size)).float().to(device) # Move to device once
 
-# ====== MODEL INIT ======
-vocos = Vocos.from_pretrained("kittn/vocos-mel-48khz-alpha1").to(device)
-vocos.eval()
-with torch.no_grad():
-    dummy_features = vocos.feature_extractor(torch.rand(size=(1, gen_buffer_size), device=device))
-    mel_count = dummy_features.shape[-1]
-    mel_filters = dummy_features.shape[1]
+"""
+Vocoder Model
+"""
 
-# ========== VAE DEFINITION ==========
+print("Loading Vocos Model...")
+vocos = Vocos.from_pretrained("kittn/vocos-mel-48khz-alpha1").to(device)
+
+# freeze model parameters
+for param in vocos.parameters():
+    param.requires_grad = False
+
+vocoder_features = vocos.feature_extractor(torch.rand(size=(1, audio_window_length_vocos), dtype=torch.float32).to(device))
+audio_mel_count_vocos = vocoder_features.shape[-1]
+audio_mel_filter_count = vocoder_features.shape[1]
+
+vocoder_features = vocos.feature_extractor(torch.rand(size=(1, audio_window_length_vae), dtype=torch.float32).to(device))
+audio_mel_count_vae = vocoder_features.shape[-1]
+audio_mel_filter_count = vocoder_features.shape[1]
+
+audio_mel_count_vae_per_vocos = audio_mel_count_vocos // audio_mel_count_vae
+
+"""
+Create Models
+"""
 
 class Encoder(nn.Module):
-    def __init__(self, sequence_length, mel_filter_count, latent_dim, rnn_layer_count, rnn_layer_size, dense_layer_sizes):
-        super(Encoder, self).__init__()
-        
-        self.sequence_length = sequence_length
-        self.mel_filter_count = mel_filter_count
-        self.latent_dim = latent_dim
-        self.rnn_layer_count = rnn_layer_count
-        self.rnn_layer_size = rnn_layer_size 
-        self.dense_layer_sizes = dense_layer_sizes
-    
-        rnn_layers = []
-        rnn_layers.append(("encoder_rnn_0", nn.LSTM(self.mel_filter_count, self.rnn_layer_size, self.rnn_layer_count, batch_first=True)))
-        
-        self.rnn_layers = nn.Sequential(OrderedDict(rnn_layers))
- 
-        dense_layers = []
-        
-        dense_layers.append(("encoder_dense_0", nn.Linear(self.rnn_layer_size, self.dense_layer_sizes[0])))
-        dense_layers.append(("encoder_dense_relu_0", nn.ReLU()))
-        
-        dense_layer_count = len(self.dense_layer_sizes)
-        for layer_index in range(1, dense_layer_count):
-            dense_layers.append(("encoder_dense_{}".format(layer_index), nn.Linear(self.dense_layer_sizes[layer_index-1], self.dense_layer_sizes[layer_index])))
-            dense_layers.append(("encoder_dense_relu_{}".format(layer_index), nn.ReLU()))
-        
-        self.dense_layers = nn.Sequential(OrderedDict(dense_layers))
-        self.fc_mu = nn.Linear(self.dense_layer_sizes[-1], self.latent_dim)
-        self.fc_std = nn.Linear(self.dense_layer_sizes[-1], self.latent_dim)
-        
-    def forward(self, x):
+    def __init__(self, latent_dim, mel_count, mel_filters,
+                 conv_channels, conv_kernel, dense_sizes):
+        super().__init__()
+        stride = ((conv_kernel[0] - 1) // 2, (conv_kernel[1] - 1) // 2)
+        padding = stride
 
-        x, (_, _) = self.rnn_layers(x)
-        x = x[:, -1, :] # only last time step 
+        layers = []
+        in_ch = 1
+        for out_ch in conv_channels:
+            layers += [
+                nn.Conv2d(in_ch, out_ch, conv_kernel, stride=stride, padding=padding),
+                nn.LeakyReLU(0.2),
+                nn.BatchNorm2d(out_ch)
+            ]
+            in_ch = out_ch
+        self.conv_layers = nn.Sequential(*layers)
+        self.flatten = nn.Flatten()
+
+        last_x = int(mel_filters // np.power(stride[0], len(conv_channels)))
+        last_y = int(mel_count // np.power(stride[1], len(conv_channels)))
+        dense_in = conv_channels[-1] * last_x * last_y
+
+        dense = []
+        in_size = dense_in
+        for size in dense_sizes:
+            dense += [nn.Linear(in_size, size), nn.ReLU()]
+            in_size = size
+        self.dense_layers = nn.Sequential(*dense)
+
+        self.fc_mu = nn.Linear(dense_sizes[-1], latent_dim)
+        self.fc_std = nn.Linear(dense_sizes[-1], latent_dim)
+
+    def forward(self, x):
+        x = self.conv_layers(x)
+        x = self.flatten(x)
         x = self.dense_layers(x)
         mu = self.fc_mu(x)
         std = self.fc_std(x)
-  
         return mu, std
 
     @staticmethod
     def reparameterize(mu, std):
-        z = mu + std*torch.randn_like(std)
-        return z
+        return mu + std * torch.randn_like(std)
 
 class Decoder(nn.Module):
-    def __init__(self, sequence_length, mel_filter_count, latent_dim, rnn_layer_count, rnn_layer_size, dense_layer_sizes):
-        super(Decoder, self).__init__()
-        
-        self.sequence_length = sequence_length
-        self.mel_filter_count = mel_filter_count
-        self.latent_dim = latent_dim
-        self.rnn_layer_size = rnn_layer_size
-        self.rnn_layer_count = rnn_layer_count
-        self.dense_layer_sizes = dense_layer_sizes
+    def __init__(self, latent_dim, mel_count, mel_filters,
+                 conv_channels, conv_kernel, dense_sizes):
+        super().__init__()
+        stride = ((conv_kernel[0] - 1) // 2, (conv_kernel[1] - 1) // 2)
 
-        # create dense layers
-        dense_layers = []
-        
-        dense_layers.append(("decoder_dense_0", nn.Linear(latent_dim, self.dense_layer_sizes[0])))
-        dense_layers.append(("decoder_relu_0", nn.ReLU()))
+        dense = [nn.Linear(latent_dim, dense_sizes[0]), nn.ReLU()]
+        for i in range(1, len(dense_sizes)):
+            dense += [nn.Linear(dense_sizes[i-1], dense_sizes[i]), nn.ReLU()]
 
-        dense_layer_count = len(self.dense_layer_sizes)
-        for layer_index in range(1, dense_layer_count):
-            dense_layers.append(("decoder_dense_{}".format(layer_index), nn.Linear(self.dense_layer_sizes[layer_index-1], self.dense_layer_sizes[layer_index])))
-            dense_layers.append(("decoder_dense_relu_{}".format(layer_index), nn.ReLU()))
- 
-        self.dense_layers = nn.Sequential(OrderedDict(dense_layers))
-        
-        # create rnn layers
-        rnn_layers = []
+        last_x = int(mel_filters // np.power(stride[0], len(conv_channels)))
+        last_y = int(mel_count // np.power(stride[1], len(conv_channels)))
+        pre_flat = conv_channels[0] * last_x * last_y
+        dense += [nn.Linear(dense_sizes[-1], pre_flat), nn.ReLU()]
+        self.dense_layers = nn.Sequential(*dense)
 
-        rnn_layers.append(("decoder_rnn_0", nn.LSTM(self.dense_layer_sizes[-1], self.rnn_layer_size, self.rnn_layer_count, batch_first=True)))
-        
-        self.rnn_layers = nn.Sequential(OrderedDict(rnn_layers))
-        
-        # final output dense layer
-        final_layers = []
-        
-        final_layers.append(("decoder_dense_{}".format(dense_layer_count), nn.Linear(self.rnn_layer_size, self.mel_filter_count)))
-        
-        self.final_layers = nn.Sequential(OrderedDict(final_layers))
-        
+        self.unflatten = nn.Unflatten(dim=1, unflattened_size=(conv_channels[0], last_x, last_y))
+
+        deconvs = []
+        padding = stride
+        output_padding = (padding[0] - 1, padding[1] - 1)
+        for i in range(1, len(conv_channels)):
+            deconvs += [
+                nn.BatchNorm2d(conv_channels[i-1]),
+                nn.ConvTranspose2d(conv_channels[i-1], conv_channels[i],
+                                   conv_kernel, stride=stride,
+                                   padding=padding, output_padding=output_padding),
+                nn.LeakyReLU(0.2),
+            ]
+        deconvs += [
+            nn.BatchNorm2d(conv_channels[-1]),
+            nn.ConvTranspose2d(conv_channels[-1], 1,
+                               conv_kernel, stride=stride,
+                               padding=padding, output_padding=output_padding)
+        ]
+        self.conv_layers = nn.Sequential(*deconvs)
+
     def forward(self, x):
-        # dense layers
         x = self.dense_layers(x)
-        
-        # repeat vector
-        x = torch.unsqueeze(x, dim=1)
-        x = x.repeat(1, self.sequence_length, 1)
-        
-        # rnn layers
-        x, (_, _) = self.rnn_layers(x)
-
-        # final time distributed dense layer
-        x_reshaped = x.contiguous().view(-1, self.rnn_layer_size)  # (batch_size * sequence, input_size)
-        yhat = self.final_layers(x_reshaped)
-        yhat = yhat.contiguous().view(-1, self.sequence_length, self.mel_filter_count)
-
-        return yhat
+        x = self.unflatten(x)
+        x = self.conv_layers(x)
+        return x
 
 # ==== Instantiate and load weights ====
-encoder = Encoder(mel_count, mel_filters, latent_dim, ae_rnn_layer_count, ae_rnn_layer_size, ae_dense_layer_sizes).to(device)
-decoder = Decoder(mel_count, mel_filters, latent_dim, ae_rnn_layer_count, ae_rnn_layer_size, list(reversed(ae_dense_layer_sizes))).to(device)
-encoder.load_state_dict(torch.load(ae_encoder_weights_file, map_location=device))
-decoder.load_state_dict(torch.load(ae_decoder_weights_file, map_location=device))
+encoder = Encoder(latent_dim, audio_mel_count_vae, audio_mel_filter_count, ae_conv_channel_counts, ae_conv_kernel_size, ae_dense_layer_sizes).to(device)
+decoder = Decoder(latent_dim, audio_mel_count_vae, audio_mel_filter_count, list(reversed(ae_conv_channel_counts)), ae_conv_kernel_size, list(reversed(ae_dense_layer_sizes))).to(device)
+
+if os.path.exists(ae_encoder_weights_file):
+    encoder.load_state_dict(torch.load(ae_encoder_weights_file, map_location=device))
+if os.path.exists(ae_decoder_weights_file):
+    decoder.load_state_dict(torch.load(ae_decoder_weights_file, map_location=device))
+
 encoder.eval()
 decoder.eval()
 
 # ==== Audio excerpt generation for 2D mapping ====
+print("Generating latents for mapping...")
 audio_excerpt_start_frame = 0
 audio_excerpt_end_frame = audio_waveform.shape[1]
 audio_excerpt_frame_offset = 10000
 audio_excerpts = []
-for fI in range(audio_excerpt_start_frame, audio_excerpt_end_frame - gen_buffer_size, audio_excerpt_frame_offset):
-    audio_excerpt = audio_waveform[0, fI:fI + gen_buffer_size]
+for fI in range(audio_excerpt_start_frame, audio_excerpt_end_frame - audio_window_length_vae, audio_excerpt_frame_offset):
+    audio_excerpt = audio_waveform[0, fI:fI + audio_window_length_vae]
     audio_excerpts.append(audio_excerpt)
 audio_excerpts = torch.stack(audio_excerpts, dim=0)
 batch_size = 32
@@ -200,12 +231,13 @@ with torch.no_grad():
     for eI in range(0, audio_excerpts.shape[0] - batch_size, batch_size):
         batch = audio_excerpts[eI:eI+batch_size].to(device)
         mels = vocos.feature_extractor(batch)
-        audio_encoder_in = mels.permute((0, 2, 1))
-        mu, std = encoder(audio_encoder_in)
+        mu, std = encoder(mels.unsqueeze(1))
         std = torch.nn.functional.softplus(std) + 1e-6
         encoded_batch = Encoder.reparameterize(mu, std).detach().cpu()
         audio_encodings.append(encoded_batch)
     audio_encodings = torch.cat(audio_encodings, dim=0).numpy()
+
+print("Calculating t-SNE projection...")
 tsne = TSNE(n_components=2, max_iter=5000, verbose=1)
 Z_tsne = tsne.fit_transform(audio_encodings)
 
@@ -221,6 +253,9 @@ def calc_distance_based_averaged_encoding(point2D):
     nearest_encodings = audio_encodings[indices[0]]
     nearest_2D_distances = np.linalg.norm(nearest_positions - point2D, axis=1)
     max_2D_distance = np.max(nearest_2D_distances)
+    # prevent division by zero
+    if max_2D_distance < 1e-6:
+        return nearest_encodings[0]
     norm_nearest_2D_distances = nearest_2D_distances / max_2D_distance
     weights = (1.0 - norm_nearest_2D_distances)
     return np.average(nearest_encodings, weights=weights, axis=0)
@@ -228,90 +263,130 @@ def calc_distance_based_averaged_encoding(point2D):
 # ========== AUDIO CALLBACKS ==========
 inter_audio_encodings = []
 inter_audio_encoding_index = 0
+inter_vocos_mels = torch.zeros((1, 128, 117)).to(device)
 
 @torch.no_grad()
 def encode_audio(waveform):
-    waveform = waveform.unsqueeze(0).to(device)
-    mels = vocos.feature_extractor(waveform)
-    audio_encoder_in = mels.permute((0, 2, 1))
-    mu, std = encoder(audio_encoder_in)
-    std = torch.nn.functional.softplus(std) + 1e-6
-    return Encoder.reparameterize(mu, std)
+    assert waveform.shape[1] == audio_window_length_vocos, "mismatch between waveform length and audio_window_length_vocos"
+    y_wave_vocos = waveform.to(device)
+    y_mels_vocos = vocos.feature_extractor(y_wave_vocos)
+    encodings = []
+    
+    for i in range(audio_mel_count_vae_per_vocos):
+        y_mels_vae = y_mels_vocos[:, :, i * audio_mel_count_vae:i * audio_mel_count_vae + audio_mel_count_vae]
+        mu, std = encoder(y_mels_vae.unsqueeze(1))
+        std = torch.nn.functional.softplus(std) + 1e-6
+        encoding = Encoder.reparameterize(mu, std)
+        encodings.append(encoding)
+        
+    encodings = torch.cat(encodings, dim=0)
+    return encodings
 
 @torch.no_grad()
 def decode_audio(latent):
-    mel_pred = decoder(latent).squeeze(1)
-    mel_pred = mel_pred.permute((0, 2, 1))
-    mel_pred = mel_pred.squeeze(1)
-    waveform = vocos.decode(mel_pred).reshape(1, -1)
-    return waveform
+    global inter_vocos_mels
+    yhat_mels_vae = decoder(latent).squeeze(1)
+    inter_vocos_mels = torch.cat([inter_vocos_mels[:, :, yhat_mels_vae.shape[-1]:], yhat_mels_vae.detach() ], dim=2 )
+    yhat_waveform_vocos  = vocos.decode(inter_vocos_mels)
+    yhat_waveform_vae = yhat_waveform_vocos[:, -window_size: ]
+    return yhat_waveform_vae
 
 @torch.no_grad()
 def synthesize_audio():
     """Decode the next latent encoding from the current interactive list."""
     global inter_audio_encoding_index
+    
     if len(inter_audio_encodings) == 0:
-        return torch.zeros(gen_buffer_size)
+        return torch.zeros(window_size)
+
     inter_audio_encoding_index += 1
     if inter_audio_encoding_index >= len(inter_audio_encodings):
         inter_audio_encoding_index = 0
+        
     latent = inter_audio_encodings[inter_audio_encoding_index]
-    gen_waveform = decode_audio(latent).reshape(-1)
-    return gen_waveform
+    gen_waveform = decode_audio(latent)
 
-# ========== AUDIO THREADING ==========
+    return gen_waveform[0]
+
+# ========== AUDIO STREAMING CONTROLLER ==========
 audio_queue = queue.Queue(maxsize=max_audio_queue_length)
-export_audio_buffer = []
 last_chunk = np.zeros(window_size, dtype=np.float32)
+producer_running = True
 
 def producer_thread():
     """Continuously generates audio and fills the output buffer queue."""
-    while True:
+    while producer_running:
         if not audio_queue.full():
             gen_waveform = synthesize_audio()
             audio_queue.put(gen_waveform.cpu().numpy())
         else:
-            sd.sleep(10)
+            sd.sleep(5)
 
 def audio_callback(out_data, frames, time_info, status):
     """sounddevice stream callback function."""
     global last_chunk
     output = np.zeros((frames, audio_channels), dtype=np.float32)
+    
     cursor = 0
     overlap_len = window_size // 2
-    output[cursor:cursor+overlap_len, 0] += last_chunk[overlap_len:]
+    copy_len = min(overlap_len, frames)
+    output[cursor:cursor+copy_len, 0] += last_chunk[overlap_len:overlap_len+copy_len]
     samples_needed = frames
+    
     while samples_needed > 0:
         try:
             chunk = audio_queue.get_nowait()
             chunk = (chunk * hann_window.cpu().numpy())
         except queue.Empty:
             chunk = np.zeros(window_size, dtype=np.float32)
-        chunk_copy_size = output[cursor:cursor+window_size, 0].shape[0]
+            
+        chunk_copy_size = min(window_size, samples_needed)
         output[cursor:cursor+chunk_copy_size, 0] += chunk[:chunk_copy_size]
         cursor += window_size // 2
         samples_needed = frames - cursor
         last_chunk[:] = chunk[:]
     out_data[:] = output
 
-def run_audio_stream():
-    """Main thread for launching audio producer and output stream."""
-    threading.Thread(target=producer_thread, daemon=True).start()
-    sd.sleep(2000)
-    with sd.OutputStream(
-        samplerate=audio_sr,
-        device=audio_output_device,
-        channels=audio_channels,
-        callback=audio_callback,
-        blocksize=play_buffer_size,
-        latency=playback_latency
-    ):
-        print("Streaming audio with FIFO queue... press Ctrl+C to stop.")
-        try:
-            while True:
-                sd.sleep(1000)
-        except KeyboardInterrupt:
-            print("\nStopped.")
+class AudioStreamController:
+    """Manages audio playback, including starting, stopping, and swapping devices."""
+    def __init__(self):
+        self.stream = None
+        self.is_playing = False
+        self.device_id = audio_output_device
+        threading.Thread(target=producer_thread, daemon=True).start()
+
+    def set_device(self, device_id):
+        self.device_id = device_id
+        if self.is_playing:
+            self.stop()
+            self.start()
+
+    def start(self):
+        if not self.is_playing:
+            try:
+                self.stream = sd.OutputStream(
+                    samplerate=audio_sample_rate,
+                    device=self.device_id,
+                    channels=audio_channels,
+                    callback=audio_callback,
+                    blocksize=play_buffer_size,
+                    latency=playback_latency
+                )
+                self.stream.start()
+                self.is_playing = True
+                print(f"Audio started on device {self.device_id}")
+            except Exception as e:
+                print(f"Error starting audio stream: {e}")
+
+    def stop(self):
+        if self.is_playing and self.stream:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+            self.is_playing = False
+            print("Audio stopped")
+
+audio_controller = AudioStreamController()
 
 # ========== INTERACTIVE SCATTER QT WINDOW ==========
 class ScatterPlotApp(QtWidgets.QMainWindow):
@@ -324,13 +399,17 @@ class ScatterPlotApp(QtWidgets.QMainWindow):
     """
     def __init__(self, points2D, inter_audio_encodings):
         super().__init__()
-        self.setWindowTitle("2D Scatter Plot with Click and Drag")
-        # Container and layout for pyqtgraph widget
-        container_widget = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(container_widget)
+        self.setWindowTitle("Latent Mapping Autoencoder")
+        self.resize(800, 700)
+        
+        # Container and main vertical layout
+        self.main_widget = QtWidgets.QWidget()
+        self.setCentralWidget(self.main_widget)
+        self.main_layout = QtWidgets.QVBoxLayout(self.main_widget)
+
+        # --- Scatter Plot Graph (Top element) ---
         self.graph_widget = pg.PlotWidget()
-        layout.addWidget(self.graph_widget)
-        self.setCentralWidget(container_widget)
+        self.main_layout.addWidget(self.graph_widget)
 
         # Main scatter item (fixed background points)
         self.scatter = pg.ScatterPlotItem(
@@ -351,6 +430,49 @@ class ScatterPlotApp(QtWidgets.QMainWindow):
         self.play_point = []
         self.play_scatter = pg.ScatterPlotItem(size=12, brush=pg.mkBrush(0, 255, 0, 200))
         self.graph_widget.addItem(self.play_scatter)
+
+        # --- Playback and Settings Controls (Bottom elements) ---
+        self.controls_layout = QtWidgets.QHBoxLayout()
+
+        # Device selection layout
+        self.device_layout = QtWidgets.QHBoxLayout()
+        self.device_label = QtWidgets.QLabel("Output Device:")
+        self.device_combo = QtWidgets.QComboBox()
+        
+        self.device_mapping = []
+        for i, dev in enumerate(sd.query_devices()):
+            if dev['max_output_channels'] > 0:
+                self.device_mapping.append(i)
+                self.device_combo.addItem(f"{i}: {dev['name']}")
+                if i == audio_output_device:
+                    # Set the combo box to the currently selected default
+                    self.device_combo.setCurrentIndex(len(self.device_mapping) - 1)
+                    
+        self.device_combo.currentIndexChanged.connect(self.on_device_changed)
+        
+        self.device_layout.addWidget(self.device_label)
+        self.device_layout.addWidget(self.device_combo)
+        self.controls_layout.addLayout(self.device_layout)
+        
+        # Control Buttons
+        self.start_btn = QtWidgets.QPushButton("Start Playback")
+        self.start_btn.clicked.connect(self.start_playback)
+        self.stop_btn = QtWidgets.QPushButton("Stop Playback")
+        self.stop_btn.clicked.connect(self.stop_playback)
+        
+        # Clear button inserted between Stop and Exit
+        self.clear_btn = QtWidgets.QPushButton("Clear")
+        self.clear_btn.clicked.connect(self.clearInteractiveEncodings)
+        
+        self.exit_btn = QtWidgets.QPushButton("Exit")
+        self.exit_btn.clicked.connect(self.exit_app)
+        
+        self.controls_layout.addWidget(self.start_btn)
+        self.controls_layout.addWidget(self.stop_btn)
+        self.controls_layout.addWidget(self.clear_btn)
+        self.controls_layout.addWidget(self.exit_btn)
+        
+        self.main_layout.addLayout(self.controls_layout)
 
         # Interaction state
         self.left_button_pressed = False
@@ -373,6 +495,25 @@ class ScatterPlotApp(QtWidgets.QMainWindow):
         self.graph_widget.scene().installEventFilter(self)
         self.click_encodings = inter_audio_encodings
 
+    # --- Callbacks for the newly added GUI elements ---
+    def on_device_changed(self, idx):
+        if idx >= 0 and idx < len(self.device_mapping):
+            real_device_id = self.device_mapping[idx]
+            audio_controller.set_device(real_device_id)
+
+    def start_playback(self):
+        audio_controller.start()
+
+    def stop_playback(self):
+        audio_controller.stop()
+
+    def exit_app(self):
+        global producer_running
+        self.stop_playback()
+        producer_running = False
+        self.close()
+
+    # --- Drawing and Graphing methods ---
     def addInteractiveEncoding(self, mouse_point):
         """Add an encoding for the clicked position."""
         encoding = calc_distance_based_averaged_encoding(np.array([[mouse_point.x(), mouse_point.y()]]))
@@ -479,7 +620,6 @@ class ScatterPlotApp(QtWidgets.QMainWindow):
             self.add_point_at(self.last_mouse_pos)
             
     def update_play_point(self):
-        
         global inter_audio_encoding_index
         
         if inter_audio_encoding_index >= len(self.click_points):
@@ -491,9 +631,6 @@ class ScatterPlotApp(QtWidgets.QMainWindow):
 
 # ========== APP ENTRYPOINT ==========
 if __name__ == "__main__":
-    # Run audio stream in separate thread for GUI/audio concurrency
-    audio_thread = threading.Thread(target=run_audio_stream, daemon=True)
-    audio_thread.start()
     app = QtWidgets.QApplication(sys.argv)
     main = ScatterPlotApp(Z_tsne, inter_audio_encodings)
     main.show()
