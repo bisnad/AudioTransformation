@@ -1,5 +1,8 @@
 """
-Same as audio_vae_vocos_rnn_v3.5 but with perceptual loss instead of simple MSE less on mel spectra
+Trains an LSTM-based variational audio autoencoder on short sequences of log-mel spectrograms: 
+it encodes 48 kHz waveform excerpts into spectrograms representations, 
+compresses them into latent vectors, reconstructs and decodes them to audio, 
+and optimizes mel MSE, perceptually weighted multi-resolution STFT, and cyclic KL-divergence losses.
 """
 
 """
@@ -24,7 +27,6 @@ import csv
 from vocos import Vocos
 
 import auraloss
-
 
 """
 Compute Device
