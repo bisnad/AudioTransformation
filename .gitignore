@@ -1,5 +1,17 @@
-/vae_vocos_interactive/.spyproject
-/vae_vocos/results_Gutenberg_cnn
-/vae_vocos_interactive_dims/.spyproject
-/vae_vocos_interactive_map/.spyproject
-/vae_vocos_v2/.spyproject
+# Apple Desktop Services Store
+.DS_Store
+
+# Compiled Python files (any folder)
+*.pyc
+
+# Backup files (any folder)
+*.bak
+
+# Python bytecode cache folders (any folder)
+__pycache__/
+
+# Spyder project folders (any folder)
+.spyproject/
+
+# Virtual environments (any folder)
+.venv/
