@@ -169,7 +169,7 @@ ae_max_beta = 0.01
 save_weights = True
 load_weights = False
 model_save_interval = 50
-weights_tag = "results/vae_cnn_Stocos_ld32/weights/{}_weights_epoch_400.pt"
+weights_tag = "results/vae_cnn_Stocos_ld32/weights/{}_weights_epoch_400.pth"
 
 # -------------------------------------------------------------------------------------------------
 # Fix Seeds
@@ -542,10 +542,10 @@ def train():
     return hist
 
 def save_all(tag):
-    torch.save(encoder.state_dict(), f"{save_weights_path}encoder_weights_epoch_{tag}.pt")
-    torch.save(decoder.state_dict(), f"{save_weights_path}decoder_weights_epoch_{tag}.pt")
-    torch.save({"backbone": vocos.backbone.state_dict(), "head": vocos.head.state_dict()}, f"{save_weights_path}vocos_weights_epoch_{tag}.pt")
-    torch.save(disc.state_dict(), f"{save_weights_path}disc_weights_epoch_{tag}.pt")
+    torch.save(encoder.state_dict(), f"{save_weights_path}encoder_weights_epoch_{tag}.pth")
+    torch.save(decoder.state_dict(), f"{save_weights_path}decoder_weights_epoch_{tag}.pth")
+    torch.save({"backbone": vocos.backbone.state_dict(), "head": vocos.head.state_dict()}, f"{save_weights_path}vocos_weights_epoch_{tag}.pth")
+    torch.save(disc.state_dict(), f"{save_weights_path}disc_weights_epoch_{tag}.pth")
 
 def plot_training_history(h, file_name):
     keys = [k for k in h if k not in ("beta", "lr")] + ["beta", "lr"]
